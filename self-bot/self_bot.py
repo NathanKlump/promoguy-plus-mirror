@@ -1,4 +1,6 @@
 import os
+import sys
+import time
 import discord
 import requests
 from datetime import datetime
@@ -106,12 +108,25 @@ def extract_embed_data(embed):
 # -------------------------------------------------------------------
 # Discord client definition
 # -------------------------------------------------------------------
+class CompatibleHeadersContext(discord.HeadersContext):
+    # curl_cffi's default chrome146 TLS fingerprint is blocked by Discord's
+    # Cloudflare edge (40333 / error 1020). Use a supported Chrome target.
+    @property
+    def impersonate(self):
+        return 'chrome131'
+
+
 class MessageLogger(discord.Client):
     def __init__(self, target_channel_ids, webhook_url):
         # For discord.py-self - no intents parameter needed
         super().__init__()
         self.target_channel_ids = target_channel_ids
         self.webhook_url = webhook_url
+
+    async def headers_context(self):
+        http = self.http
+        session = http._HTTPClient__asession
+        return await CompatibleHeadersContext.default(session, http.proxy, http.proxy_auth)
 
     async def on_ready(self):
         print(f'Logged in as: {self.user}')
@@ -134,8 +149,10 @@ class MessageLogger(discord.Client):
         print('Listening for messages...\n')
 
     async def on_disconnect(self):
-        print('ERROR: Bot disconnected from Discord!')
-        await self.close()
+        print('WARNING: Bot disconnected from Discord; waiting for automatic reconnect...')
+
+    async def on_resumed(self):
+        print('Reconnected to Discord gateway.')
 
     async def on_message(self, message):
         # Only log messages from target channels
@@ -216,8 +233,27 @@ if __name__ == '__main__':
         print('Please set TARGET_INPUT_CHANNEL_IDS in your .env file (comma-separated)')
         exit(1)
     
-    client = MessageLogger(
-        target_channel_ids=channel_ids,
-        webhook_url=FLASK_ENDPOINT
-    )
-    client.run(DISCORD_TOKEN_SELF)
+    retry_delay = 60
+    while True:
+        client = MessageLogger(
+            target_channel_ids=channel_ids,
+            webhook_url=FLASK_ENDPOINT
+        )
+        try:
+            client.run(DISCORD_TOKEN_SELF)
+        except discord.LoginFailure as e:
+            print(f'FATAL: Discord rejected the self-bot token: {e}')
+            sys.exit(2)
+        except discord.Forbidden as e:
+            print(f'ERROR: Discord blocked login: {e}')
+            print(f'Retrying in {retry_delay} seconds...')
+            time.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 3600)
+        except Exception as e:
+            print(f'ERROR: Self-bot crashed: {e!r}')
+            print(f'Retrying in {retry_delay} seconds...')
+            time.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 3600)
+        else:
+            print('Self-bot exited cleanly.')
+            sys.exit(0)
